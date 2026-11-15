@@ -78,7 +78,7 @@ jobs:
               git add "$f"
             done
 
-            git commit --no-edit
+            git commit --no-edit --cleanup=strip
           }
 
           git remote add upstream https://github.com/jaywcjlove/linux-command.git 2>/dev/null \
