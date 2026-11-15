@@ -22,7 +22,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Sync with upstream jaywcjlove/linux-command
+      - name: Sync with upstream and push
         run: |
           set -euo pipefail
 
@@ -30,6 +30,56 @@ jobs:
           # 缺 user.name/user.email 会 fatal: empty ident name (exit 128)。
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # 这两个文件里 <!--AUTO_GENERATED_PLEASE_DONT_DELETE_IT--> 包裹的内容
+          # 由 ci.yml 的机器人（github-action-contributors +
+          # github-action-modify-file-content）在每次 push 后重写。
+          # 本 fork 与上游各自生成一份贡献者列表，同一段内容两边都在改，
+          # 于是每天定时同步必然 CONFLICT（2026-10-31 起连续失败 15 次）。
+          # 处理方式：冲突只允许出现在这两个文件里，按 hunk 取「本 fork 版本」，
+          # 其余上游改动照常合入；推送后 ci.yml 会按合并后的完整历史重新生成列表。
+          AUTOGEN_FILES="README.md template/contributors.ejs"
+
+          merge_with_autoresolve() {
+            local ref="$1"
+            if git merge --no-edit "$ref"; then
+              return 0
+            fi
+
+            local conflicts unexpected="" f
+            conflicts=$(git diff --name-only --diff-filter=U || true)
+            if [ -z "$conflicts" ]; then
+              echo "::error::合并 $ref 失败，且没有冲突文件可处理" >&2
+              git merge --abort || true
+              return 1
+            fi
+
+            for f in $conflicts; do
+              case " $AUTOGEN_FILES " in
+                *" $f "*) ;;
+                *) unexpected="$unexpected $f" ;;
+              esac
+            done
+
+            if [ -n "$unexpected" ]; then
+              echo "::error::出现非自动生成文件的冲突:$unexpected（需人工处理）" >&2
+              git merge --abort || true
+              return 1
+            fi
+
+            for f in $conflicts; do
+              echo "自动解决冲突（保留本 fork 的自动生成内容）: $f"
+              # 阶段 1/2/3 = base / ours / theirs；--ours 只让冲突 hunk 取 ours，
+              # 上游的非冲突改动仍然保留，比 git checkout --ours 整文件覆盖更安全。
+              git show ":1:$f" > /tmp/lc-base 2>/dev/null || : > /tmp/lc-base
+              git show ":2:$f" > /tmp/lc-ours
+              git show ":3:$f" > /tmp/lc-theirs
+              git merge-file --ours -p /tmp/lc-ours /tmp/lc-base /tmp/lc-theirs > "$f" || true
+              git add "$f"
+            done
+
+            git commit --no-edit
+          }
 
           git remote add upstream https://github.com/jaywcjlove/linux-command.git 2>/dev/null \
             || git remote set-url upstream https://github.com/jaywcjlove/linux-command.git
@@ -40,20 +90,16 @@ jobs:
           if git merge-base --is-ancestor upstream/master HEAD; then
             echo "已包含 upstream/master，无需同步。"
           else
-            # 用 merge 而不是 rebase：本 fork 有自己的提交（workflow / sitemap 等），
+            # 用 merge 而不是 rebase：本 fork 有自己的提交（workflow / build.mjs 等），
             # rebase 会重写本地提交哈希，导致随后 push 非快进被拒。
-            git merge --no-edit upstream/master
+            merge_with_autoresolve upstream/master
           fi
-
-      - name: Push
-        run: |
-          set -euo pipefail
 
           # ci.yml 会在 push 后由机器人追加 doc 提交，origin 可能在本次运行期间前进，
           # 所以推送前先整合 origin，并允许重试。
           for i in 1 2 3; do
             git fetch --no-tags origin master
-            git merge --no-edit FETCH_HEAD
+            merge_with_autoresolve origin/master
             if git push origin HEAD:master; then
               echo "已同步到 origin/master"
               exit 0
@@ -62,5 +108,5 @@ jobs:
             sleep $((i * 5))
           done
 
-          echo "重试 3 次仍无法推送" >&2
+          echo "::error::重试 3 次仍无法推送" >&2
           exit 1
